@@ -317,9 +317,7 @@ export async function deployPages(
   }
 
   // Step 4: 创建 deployment（与 wrangler 保持一致：可选字段仅在存在时添加）
-  // 手工拼 multipart（buildMultipartBody）：走代理时 proxyFetch 会切到 node-fetch@2，
-  // 它无法序列化 undici 的 FormData（body 变成 "[object FormData]"、Content-Type 变成
-  // text/plain），会被 Cloudflare 以 415 拒收。
+  // 手动构建 multipart：走代理时 node-fetch 无法序列化 FormData（CF 返回 415）
   const uploadParts: MultipartPart[] = [
     { name: 'manifest', content: JSON.stringify(manifest) },
   ];

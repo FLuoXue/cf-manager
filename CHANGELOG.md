@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.5.2] - 2026-12-19
+
+### 🔄 上游合并
+
+- **合并上游 v2.4.2–v2.4.4**：将上游 `upstream/master`（`c931261`）整合到本地 2.5.x 开发线，保留本地公开定价端点、`accounts.password` 恢复及代理上传修复，同时纳入上游的 API Token 部署工作流、Worker JSON 环境变量、DNS 滚动修复与上游 CF 401/403 错误映射。
+  - **代理 multipart 上传统一**：合并双方独立实现的 415 修复，采用上游的 part 名称转义、固定 boundary 与缺省 MIME 处理，并保留本地 `content` 接口与 node-fetch/真实部署回归测试。
+  - **上游错误与鉴权契约**：双端新增 `cfError.ts`，将 Cloudflare 上游 401/403/429/5xx 映射为稳定的 502/400 业务错误，避免前端把上游 403 误判为登录失效；`API_SECRET` 错误改为 401 `UNAUTHORIZED`。
+  - **部署工作流**：新增 `deploy-cf-token.yml` 与 `actions/deploy-cf/cf-auth.sh`，支持 Cloudflare API Token 或 Global API Key 双凭据；补充 API Token 权限说明与 `full_wipe` 种子账户约束。
+  - **Worker / DNS 体验**：Worker 环境变量新增 JSON binding 支持与校验；DNS 域名列表修复滚动链、网格行高与窄屏布局。
+
+### 📦 版本与发布
+
+- 同步三端 `package.json` 版本为 `2.5.2`，更新锁文件版本元数据；`scripts/gen-version.js` 与 `worker/build.js` 继续以本 CHANGELOG 首条版本号生成运行期版本信息。
+- 发布前验证：三端类型检查、Lint（0 error）、backend/worker 单测、backend/frontend 构建与 Worker 发布包构建通过；详见发布记录。
+
 ## [2.5.1] - 2026-10-08
 
 ### 🐞 修复与优化
@@ -23,6 +38,47 @@
 ### ⚠️ 升级说明
 
 - 本版本**不执行**移除 `accounts.password` 的删列迁移（上游 backend `0008_accounts_drop_password`、worker `0009_accounts_drop_password.sql` 均已移除），旧库中已有的密码数据会原样保留；仅当该列确实缺失时，由新迁移 `0011` 补回一个空列。
+
+## [2.4.4] - 2026-10-27
+
+### 🐞 修复与优化
+
+- **账号 API Token 权限不足时前端被强制退出（closes #68）**：Cloudflare 对「Token 未授权该 Zone / 缺少 Zone Settings:Read 等」返回 401 / 403，此前被原样透传给浏览器，前端拦截器把任意 403 当作会话失效，清掉 `api_token` 并跳回登录页——表现就是「点开一个域名，报错并自动退出」。
+  - **双端统一映射上游错误**：新增 `services/cfError.ts`（backend 与 worker 内容一致），把上游 401 → `502 CF_AUTH_FAILED`、403 → `502 CF_PERMISSION_DENIED`、429 → `502 CF_RATE_LIMITED`、5xx / 网络错误 → `502 CF_UPSTREAM_ERROR`、其它 4xx → `400 CF_BAD_REQUEST`，并附 Cloudflare 原始错误摘要（如 `9109 Unauthorized to access requested resource`）。上游状态码不再出现在对外响应里，「账号凭证问题」与「本系统鉴权失败」彻底分开。
+  - backend 在 `errorHandler` 中同时识别 SDK（`cloudflare` v6）的 `APIError` 与自建 fetch 封装的 `CfHttpError`（`zoneService` 已改为抛后者）；worker 的 `CfApiError` 自带 `statusCode` / `code`，路由仍可用 `e.body` 判断 R2 未开通（`10042`）等场景。
+  - **鉴权契约纠正**：`API_SECRET` 错误此前返回 `403 FORBIDDEN`（与会话失效混淆），双端改为 `401 UNAUTHORIZED`；store 的「默认源 URL 不可修改」改用独立错误码 `DEFAULT_SOURCE_LOCKED`。前端拦截器只在 `401` 或明确的鉴权错误码（`UNAUTHORIZED` / `INVALID_API_KEY` / `TOKEN_EXPIRED` / 兼容旧后端的 `FORBIDDEN`）时登出，其余 403（`DEMO_PROTECTED`、`R2_NOT_ENABLED` 等）只提示不登出。
+  - **DNS 页体验**：记录列表与 Zone 设置加载失败时，除全局提示外还在面板内显示可关闭的告警条（含具体缺哪个权限），列表保持可用状态而非空白；`dnsStore` 新增 `recordsError` / `settingsError` 承载失败原因。
+  - 新增双端单测 `cfError.test.ts`（backend 12 项、worker 6 项）锁定映射表与「绝不透传 401 / 403」的约束。
+- 无数据库变更，无需迁移。
+
+## [2.4.3] - 2026-10-27
+
+### ✨ 新功能
+
+- **Worker 环境变量支持 JSON 类型（closes #65）**：变量类型由「明文 / 机密」扩展为「明文 / 机密 / JSON」。
+  - 写入侧生成 Cloudflare 原生 `json` binding（`{ type: 'json', name, json: <解析后的值> }`），运行时 `env.X` 直接是对象 / 数组 / 数字，**不是** JSON 字符串；读取侧从 `binding.json` 取值并以缩进格式化回显，便于直接编辑。
+  - Worker 设置抽屉与部署对话框的变量行均新增类型下拉：JSON 用多行输入框，带实时校验（为空或格式错误时红字提示并阻止保存）；变量列表类型列区分明文 / 机密 / JSON 三态，JSON 值压缩为单行显示；编辑时带出当前值而非留空。
+  - 重部署 diff 指纹改为「类型 + 规范化值」比较，JSON 值忽略缩进 / 空白差异，仅格式不同的编辑不再触发无意义的重部署；类型变化（明文 ↔ JSON）会被正确识别。
+  - Pages 的 `env_vars` 只有 `plain_text / secret_text`（Cloudflare API 未定义 json 类型），因此 Pages 项目不提供 JSON 选项，切到 Pages 时已有 JSON 行自动降级为明文（序列化后的 JSON 文本，Functions 侧需自行 `JSON.parse`）。
+  - backend 与 worker 双端对称实现（`bindings.ts` / `workerConfig.ts`），并补齐中英文文案（`workers.envVars.jsonLabel / jsonPlaceholder / jsonRequired / jsonInvalid`）。
+- 无数据库变更，无需迁移。
+
+### 🐞 修复与优化
+
+- **DNS 管理页无法向下滚动（closes #66）**：左侧域名列表的滚动链断裂——`n-spin` 的 `.n-spin-container / .n-spin-content` 未参与 flex 高度链，列表内容溢出后被卡片 `overflow: hidden` 裁掉且没有滚动容器承接；同时网格行用 `1fr`（最小值为 `auto`）会被内容撑高，导致卡片内高度与内容高度错位。
+  - 列表外包一层 `.dns-list-scroll` 作为显式滚动容器（`flex: 1 1 0%` + `min-height: 0` + `overflow-y: auto`），并让 n-spin 的两层包裹元素参与 flex 链；卡片内容区改为 `overflow: hidden`，滚动只由内层负责，避免双层高度链互相打架。
+  - 网格行高改为 `minmax(0, 1fr)` 并对容器裁切，行高严格受视口约束，不再被展开的账号分组撑出屏幕。
+  - 窄屏（≤ 640px，与 `n-grid` 的 `m` 断点对齐）两列改为上下堆叠时不再固定整页高度：左侧列表随内容展开、由 `.page-view` 统一滚动，右侧详情保留 `70vh` 定高以维持表格与设置表单的内部滚动。
+
+## [2.4.2] - 2026-10-14
+
+### 🔧 CI
+
+- **部署工作流支持 Cloudflare API Token（closes #40）**：新增 `deploy-cf-token.yml`（Environment Secrets 方式）与 `actions/deploy-cf/cf-auth.sh`，composite action 的5 处 REST 调用改为按凭据自动择一（`CLOUDFLARE_API_TOKEN` → Bearer，否则回退 legacy `X-Auth-*`）。seed 按 `accounts.auth_type` 的 CHECK 约束分别写入 `api_token` 或 `api_key + email`；`demo_mode` 在 token 场景改按 `accounts.account_id` 匹配（原依赖邮箱，token 无邮箱）。未配置 Token 时行为与改动前完全一致。
+- **`deploy-cf.yml` 支持凭据二选一**：`cf_api_token`（推荐）或 `cf_global_key` + `cf_email`（legacy），都未填写时在第 2 步 `exit 1`，避免后续步骤带着空凭据发出必然 401 的请求。
+- **部署链路三个隐患修复**：输入不再直接插值进 shell 控制流（改用 `$VAR` 引用，消除注入面）；仅在非空时导出认证变量，避免 wrangler 读到空值；D1 ID 解析失败时提前中止，不再把 `database_id = ""` 静默写入 `wrangler.toml`。
+- **文档补充 API Token 部署方式与权限清单**：`README.md` / `README.zh-CN.md` / `docs/deploy.md` 改以 API Token 为推荐路径，新增 5 个 Account 级权限的用途对照表、官方模板 `Edit Cloudflare Workers` 建议，以及 `full_wipe` 种子账户的 DNS 权限限制说明。
+- 无数据库变更，无需迁移。
 
 ## [2.4.1] - 2026-09-29
 

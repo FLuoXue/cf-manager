@@ -139,25 +139,22 @@ async function deployWorkerAssets(
   let completionJwt = sessionJwt;
   for (let bi = 0; bi < buckets.length; bi++) {
     const bucket = buckets[bi];
-    const uploadParts: MultipartPart[] = [];
+    // 手动构建 multipart：走代理时 node-fetch 无法序列化 FormData（CF 返回 415）
+    const upParts: MultipartPart[] = [];
     for (const hash of bucket) {
       const buf = hashToBuffer.get(hash);
       if (!buf) {
         appLogger.warn(`[Worker Assets] Hash ${hash} not found in local files, skipping`);
         continue;
       }
-      uploadParts.push({
-        name: hash,
-        filename: hash,
-        contentType: getContentType(hashToPath.get(hash) || ''),
-        content: buf.toString('base64'),
-      });
+      // MIME 类型至关重要：CF 按此值设置响应 Content-Type，缺失会导致浏览器拒绝加载 JS 模块
+      upParts.push({ name: hash, content: buf.toString('base64'), filename: hash, contentType: getContentType(hashToPath.get(hash) || '') });
     }
-    const { body: uploadBody, contentType: uploadContentType } = buildMultipartBody(uploadParts);
+    const { body: upBody, contentType: upContentType } = buildMultipartBody(upParts);
     const upResp = await proxyFetch(`${CF_BASE}/accounts/${accountId}/workers/assets/upload?base64=true`, {
       method: 'POST',
-      headers: { 'Content-Type': uploadContentType, Authorization: `Bearer ${completionJwt}`, 'User-Agent': 'wrangler/4.112.0' },
-      body: uploadBody,
+      headers: { Authorization: `Bearer ${completionJwt}`, 'User-Agent': 'wrangler/4.112.0', 'Content-Type': upContentType },
+      body: upBody,
     }, 300000, undefined, account);
     if (!upResp.ok) {
       const txt = await upResp.text();
@@ -280,38 +277,30 @@ export async function deployWorker(
   // 与这里的模块上传是两条独立通道，不要在此排除 assets/。
   const moduleFiles = moduleParts;
 
-  // 手工拼 multipart（buildMultipartBody）：走代理时 proxyFetch 会切到 node-fetch@2，
-  // 而 node-fetch 无法序列化 undici 的 FormData，会把它变成 "[object FormData]" + text/plain，
-  // CF 直接 415 code 10001 拒收。
-  const uploadParts: MultipartPart[] = [
-    { name: 'metadata', contentType: 'application/json', content: JSON.stringify(metadata) },
+  // 手动构建 multipart（不用 new FormData()）：proxyFetch 配置代理时走 node-fetch，
+  // 无法序列化内置 FormData 也不会补 Content-Type，CF 会返回 415；
+  // SDK 的 scripts.update 在部分版本也会破坏 multipart，故统一走 fetch + 手工拼 body。
+  const scriptParts: MultipartPart[] = [
+    { name: 'metadata', content: JSON.stringify(metadata), contentType: 'application/json' },
   ];
 
   if (moduleFiles && moduleFiles.length > 0) {
-    // 多模块：zip 解压出的每个文件一个 files= part，main_module 指向入口文件
+    // 多模块：zip 解压出的每个文件一个 part，main_module 指向入口文件
     if (!moduleFiles.some(m => m.path === mainModule)) {
       throw new Error(`main_module "${mainModule}" 未在 zip 模块中找到（已包含: ${moduleFiles.map(m => m.path).join(', ')}）`);
     }
     for (const m of moduleFiles) {
       const isJs = /\.(m?js|cjs)$/i.test(m.path);
-      uploadParts.push({
-        name: m.path,
-        filename: m.path,
-        contentType: isJs ? 'application/javascript+module' : getContentType(m.path),
-        content: m.buffer,
-      });
+      scriptParts.push({ name: m.path, content: m.buffer, filename: m.path, contentType: isJs ? 'application/javascript+module' : getContentType(m.path) });
     }
   } else {
     // 单模块（默认）：兼容旧路径，脚本内容即 worker.js
-    uploadParts.push({
-      name: 'worker.js',
-      filename: 'worker.js',
-      contentType: 'application/javascript+module',
-      content: typeof scriptContent === 'string' ? Buffer.from(scriptContent, 'utf-8') : scriptContent,
-    });
+    const contentBytes = typeof scriptContent === 'string'
+      ? new TextEncoder().encode(scriptContent)
+      : new Uint8Array(scriptContent);
+    scriptParts.push({ name: 'worker.js', content: contentBytes, filename: 'worker.js', contentType: 'application/javascript+module' });
   }
-
-  const { body: formBody, contentType: formContentType } = buildMultipartBody(uploadParts);
+  const { body: scriptBody, contentType: scriptContentType } = buildMultipartBody(scriptParts);
 
   // 版本化优先（对齐 Store 部署通道 workerDeploy.ts）：
   // 版本化 worker 下传统 PUT 的 metadata.bindings 会被 CF 忽略，必须用 Versions API 提交才能让 vars/bindings 生效。
@@ -324,8 +313,8 @@ export async function deployWorker(
   if (checkResp.status === 404) {
     const createResp = await proxyFetch(`${CF_BASE}/accounts/${accountId}/workers/scripts/${name}`, {
       method: 'PUT',
-      headers: { 'Content-Type': formContentType, ...authHeaders, 'User-Agent': 'wrangler/4.112.0' },
-      body: formBody,
+      headers: { ...authHeaders, 'User-Agent': 'wrangler/4.112.0', 'Content-Type': scriptContentType },
+      body: scriptBody,
     }, 300000, undefined, account);
     respJson = await createResp.json() as any;
     if (!createResp.ok || !respJson.success) {
@@ -338,8 +327,8 @@ export async function deployWorker(
     // 已存在：优先 Versions API（版本化 worker 下 bindings 才能生效）
     const versionResp = await proxyFetch(`${CF_BASE}/accounts/${accountId}/workers/scripts/${name}/versions?bindings_inherit=strict`, {
       method: 'POST',
-      headers: { 'Content-Type': formContentType, ...authHeaders, 'User-Agent': 'wrangler/4.112.0' },
-      body: formBody,
+      headers: { ...authHeaders, 'User-Agent': 'wrangler/4.112.0', 'Content-Type': scriptContentType },
+      body: scriptBody,
     }, 300000, undefined, account);
     const versionJson = await versionResp.json() as any;
     if (versionResp.ok && versionJson.success) {
@@ -349,8 +338,8 @@ export async function deployWorker(
       appLogger.warn(`[Worker Deploy] Versions API unavailable for ${name} (${versionResp.status}), falling back to PUT`);
       const putResp = await proxyFetch(`${CF_BASE}/accounts/${accountId}/workers/scripts/${name}`, {
         method: 'PUT',
-        headers: { 'Content-Type': formContentType, ...authHeaders, 'User-Agent': 'wrangler/4.112.0' },
-        body: formBody,
+        headers: { ...authHeaders, 'User-Agent': 'wrangler/4.112.0', 'Content-Type': scriptContentType },
+        body: scriptBody,
       }, 300000, undefined, account);
       respJson = await putResp.json() as any;
       if (!putResp.ok || !respJson.success) {

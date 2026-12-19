@@ -92,10 +92,8 @@ export async function deployWorkerAssets(
   let completionJwt = sessionJwt;
   for (let bi = 0; bi < buckets.length; bi++) {
     const bucket = buckets[bi];
-    // 手工拼 multipart（buildMultipartBody）：走代理时 proxyFetch 会切到 node-fetch@2，
-    // 它无法序列化 undici 的 FormData（body 变成 "[object FormData]"、Content-Type 变成
-    // text/plain），会被 Cloudflare 以 415 拒收。
-    const uploadParts: MultipartPart[] = [];
+    // 手动构建 multipart：走代理时 node-fetch 无法序列化 FormData（CF 返回 415）
+    const upParts: MultipartPart[] = [];
     for (const hash of bucket) {
       const buf = hashToBuffer.get(hash);
       if (!buf) {
@@ -105,19 +103,14 @@ export async function deployWorkerAssets(
       // MIME 类型至关重要：CF 按此值设置响应 Content-Type。
       // 用 octet-stream 会导致浏览器拒绝加载 JS 模块。
       const filePath = hashToPath.get(hash) || '';
-      uploadParts.push({
-        name: hash,
-        filename: hash,
-        contentType: getContentType(filePath),
-        content: buf.toString('base64'),
-      });
+      upParts.push({ name: hash, content: buf.toString('base64'), filename: hash, contentType: getContentType(filePath) });
     }
-    const { body: uploadBody, contentType: uploadContentType } = buildMultipartBody(uploadParts);
+    const { body: upBody, contentType: upContentType } = buildMultipartBody(upParts);
     const upResp = await withRetry(() =>
       proxyFetch(`${CF_BASE}/accounts/${accountId}/workers/assets/upload?base64=true`, {
         method: 'POST',
-        headers: { 'Content-Type': uploadContentType, Authorization: `Bearer ${completionJwt}`, 'User-Agent': 'wrangler/4.112.0' },
-        body: uploadBody,
+        headers: { Authorization: `Bearer ${completionJwt}`, 'User-Agent': 'wrangler/4.112.0', 'Content-Type': upContentType },
+        body: upBody,
       }, 300000, undefined, account),
     );
     if (!upResp.ok) {

@@ -16,14 +16,15 @@ export interface MultipartBody {
   boundary: string;
 }
 
+/** multipart 中的单个 part */
 export interface MultipartPart {
   /** form-data 字段名 */
   name: string;
+  content: string | Uint8Array | Buffer;
   /** 提供时以文件附件发送（Worker 模块与静态资源都是这种形式） */
   filename?: string;
-  /** 省略时不写 Content-Type 行（对齐 undici 对纯字符串字段的序列化） */
+  /** 省略时字符串字段不写 Content-Type，文件字段按 application/octet-stream */
   contentType?: string;
-  content: string | Uint8Array | Buffer;
 }
 
 // 将 string / Uint8Array / Buffer 安全转换为独立 Buffer（拷贝，不共享底层内存）
@@ -33,6 +34,15 @@ function toBuffer(content: string | Uint8Array | Buffer): Buffer {
   const copy = Buffer.alloc(content.byteLength);
   copy.set(content);
   return copy;
+}
+
+function generateBoundary(): string {
+  return '----formdata-cf-manager-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+}
+
+// part 名/文件名中的引号与换行需转义（对齐 undici / wrangler）
+function escapeName(name: string): string {
+  return name.replace(/"/g, '%22').replace(/\r?\n/g, '');
 }
 
 /**
@@ -47,18 +57,18 @@ function toBuffer(content: string | Uint8Array | Buffer): Buffer {
  *
  * 手动构建可精确控制每个 part 的字节，Buffer.concat 后 Content-Length 完全确定。
  */
-export function buildMultipartBody(parts: MultipartPart[]): MultipartBody {
-  const boundary = '----formdata-cf-manager-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+export function buildMultipartBody(parts: MultipartPart[], boundary?: string): MultipartBody {
+  const bnd = boundary || generateBoundary();
   const chunks: Buffer[] = [];
   const CRLF = '\r\n';
 
   for (const part of parts) {
-    chunks.push(Buffer.from(`--${boundary}${CRLF}`));
-    chunks.push(Buffer.from(part.filename === undefined
-      ? `Content-Disposition: form-data; name="${part.name}"${CRLF}`
-      : `Content-Disposition: form-data; name="${part.name}"; filename="${part.filename}"${CRLF}`));
-    if (part.contentType !== undefined) {
-      chunks.push(Buffer.from(`Content-Type: ${part.contentType}${CRLF}`));
+    chunks.push(Buffer.from(`--${bnd}${CRLF}`));
+    const filename = part.filename ? `; filename="${escapeName(part.filename)}"` : '';
+    chunks.push(Buffer.from(`Content-Disposition: form-data; name="${escapeName(part.name)}"${filename}${CRLF}`));
+    // 字符串字段不写 Content-Type（对齐 undici）；文件字段缺 MIME 时按 octet-stream
+    if (part.filename || part.contentType) {
+      chunks.push(Buffer.from(`Content-Type: ${part.contentType || 'application/octet-stream'}${CRLF}`));
     }
     chunks.push(Buffer.from(CRLF));
     chunks.push(toBuffer(part.content));
@@ -66,9 +76,9 @@ export function buildMultipartBody(parts: MultipartPart[]): MultipartBody {
   }
 
   // 结束边界
-  chunks.push(Buffer.from(`--${boundary}--${CRLF}`));
+  chunks.push(Buffer.from(`--${bnd}--${CRLF}`));
 
-  return { body: Buffer.concat(chunks), contentType: `multipart/form-data; boundary=${boundary}`, boundary };
+  return { body: Buffer.concat(chunks), contentType: `multipart/form-data; boundary=${bnd}`, boundary: bnd };
 }
 
 /**
